@@ -71,8 +71,48 @@ test("playlist API preview/import, authorization, fill and duplicate preservatio
 
 test("bundled public playlist loads offline and updates opted-in imported links",async()=>{
   const p=await api("/api/playlists/preview","POST",{mode:"preset",replaceImported:true});assert.equal(p.status,200);
-  assert.equal(p.data.total,76);assert.equal(p.data.entries.length,65);assert.equal(p.data.skipped.drm,11);
+  assert.equal(p.data.total,76);assert.equal(p.data.entries.length,76);assert.equal(p.data.skipped.drm,0);assert.equal(p.data.entries.filter(e=>e.drmSuspected).length,11);assert.equal(p.data.entries.filter(e=>e.group==="VTV").length,12);
   const vtv1=p.data.entries.find(e=>e.name==="VTV1");assert(vtv1);assert.equal(vtv1.action,"update");
   const r=await api("/api/playlists/import","POST",{previewId:p.data.id,selected:[vtv1.id],authorized:true});
-  assert.equal(r.status,200);assert.equal(r.data.updated,1);const c=(await api("/api/channels/vn-0")).data;assert.equal(c.source,vtv1.source);assert.equal(c.importedFrom,"https://github.com/khanh71/All-In-One-IPTV/blob/main/http-iptv.m3u");
+  assert.equal(r.status,200);assert.equal(r.data.updated,1);const c=(await api("/api/channels/vn-0")).data;assert.equal(c.source,vtv1.source);assert.equal(c.importedFrom,"user-playlist-2026-12-27");
+});
+
+test("explicit replace-all imports the full 76-channel preset atomically, preserves local media/demo and writes backup",async()=>{
+  const custom=await api("/api/channels","POST",{name:"Obsolete test URL",kind:"url",source:"https://example.test/obsolete.m3u8"});
+  assert.equal(custom.status,201);
+  const local=await api("/api/channels","POST",{name:"Local media test",kind:"file",source:"local.mp4"});
+  assert.equal(local.status,201);
+  const before=(await api("/api/channels")).data;
+  const p=await api("/api/playlists/preview","POST",{mode:"preset",replaceAll:true});
+  assert.equal(p.status,200);assert.equal(p.data.replaceAll,true);
+  const ids=p.data.entries.map(e=>e.id);
+  const payload={previewId:p.data.id,selected:ids,authorized:true,replaceAll:true};
+  assert.equal((await api("/api/playlists/import","POST",{...payload,authorized:false})).status,400);
+  assert.equal((await api("/api/playlists/import","POST",{...payload,replaceAll:false})).status,400);
+  assert.equal((await api("/api/playlists/import","POST",{...payload,selected:ids.slice(1)})).status,400);
+  assert.deepEqual((await api("/api/channels")).data,before);
+  const r=await api("/api/playlists/import","POST",payload);
+  assert.equal(r.status,200);assert.equal(r.data.total,76);assert(r.data.backup.startsWith("channels-backup-"));
+  const backup=JSON.parse(await readFile(path.join(dir,r.data.backup),"utf8"));assert.deepEqual(backup,before);
+  const after=(await api("/api/channels")).data,iptv=after.filter(c=>c.kind==="url");
+  assert.equal(iptv.length,76);assert.equal(iptv.filter(c=>c.group==="VTV").length,12);
+  assert.equal(iptv.filter(c=>c.drmSuspected).length,11);
+  assert.equal(iptv.find(c=>c.name==="VTV1").id,"vn-0");
+  assert(!after.some(c=>c.id===custom.data.id));assert(after.some(c=>c.id===local.data.id));
+  assert(after.some(c=>c.id==="demo-sync"));assert(after.some(c=>c.id==="demo-motion"));
+  assert.deepEqual(JSON.parse(await readFile(path.join(dir,"channels.json"),"utf8")),after);
+  assert.deepEqual(iptv.map(c=>c.source),p.data.entries.map(e=>e.source));
+  assert.equal((await api("/api/playlists/import","POST",payload)).status,404);
+});
+
+test("replace-all rejects stale preview and incomplete playlist before mutation",async()=>{
+  const partial=await api("/api/playlists/preview","POST",{mode:"paste",replaceAll:true,text:"#EXTM3U\n#EXTINF:-1,Missing"});
+  assert.equal(partial.status,400);
+  const p=await api("/api/playlists/preview","POST",{mode:"preset",replaceAll:true});
+  const c=await api("/api/channels","POST",{name:"Concurrent edit",kind:"url",source:"https://example.test/concurrent.m3u8"});
+  assert.equal(c.status,201);
+  const r=await api("/api/playlists/import","POST",{previewId:p.data.id,selected:p.data.entries.map(e=>e.id),authorized:true,replaceAll:true});
+  assert.equal(r.status,409);
+  assert.equal((await api("/api/channels/"+c.data.id)).status,200);
+  await api("/api/channels/"+c.data.id,"DELETE");
 });

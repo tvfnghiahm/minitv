@@ -3,6 +3,7 @@ export const GIST_PAGE="https://gist.github.com/quanghuyhh/3caf2d5809d12fe932f7c
 export const GIST_RAW=GIST_PAGE+"/raw/7372b4bb36ba43516a036c9840a577946ca630f8/tv.m3u8";
 const GIST_ID="3caf2d5809d12fe932f7ca30db51d6f8";
 export const GITHUB_PAGE="https://github.com/khanh71/All-In-One-IPTV/blob/main/http-iptv.m3u";
+export const PRESET_ORIGIN="user-playlist-2026-12-27";
 export const GITHUB_RAW="https://raw.githubusercontent.com/khanh71/All-In-One-IPTV/main/http-iptv.m3u";
 const MAX_BYTES=512*1024;
 function failure(message,status=400){return Object.assign(new Error(message),{status})}
@@ -47,18 +48,23 @@ export function parsePlaylist(text,{gist=false,publicSource=false}={}){
     if((gist||publicSource)&&/\b(?:music|radio)\b|ca\s*nhạc|âm\s*nhạc/i.test(item.name+" "+item.group)){skipped.music++;continue}
     // A URL with a DRM-related label is not proof of encryption, but leave it
     // out of the FFmpeg prototype rather than trying to bypass protection.
-    if(publicSource&&/drm|widevine|fairplay|playready/i.test(new URL(line).hostname+new URL(line).pathname)){skipped.drm++;continue}
+    const drmSuspected=/drm|widevine|fairplay|playready/i.test(new URL(line).hostname+new URL(line).pathname);
+    if(publicSource&&drmSuspected){skipped.drm++;continue}
     const key=channelKey(item.name);
     if(!key||seenNames.has(key)||seenSources.has(line)){skipped.duplicate++;continue}
     seenNames.add(key);seenSources.add(line);
     let host;
     try{host=new URL(line).hostname}catch{host=""}
-    entries.push({id:String(entries.length+1),...item,source:line,host});
+    entries.push({id:String(entries.length+1),...item,source:line,host,...(drmSuspected?{drmSuspected:true}:{})});
   }
   if(pending)skipped.missingUrl++;
   return {entries,total,skipped};
 }
-export function annotateEntries(entries,channels,{replaceImported=false}={}){
+export function annotateEntries(entries,channels,{replaceImported=false,replaceAll=false}={}){
+  if(replaceAll){
+    const old=new Map(channels.filter(c=>c.kind==="url"&&!c.locked).map(c=>[channelKey(c.name),c]));
+    return entries.map(e=>({...e,action:old.has(channelKey(e.name))?"update":"add"}));
+  }
   const byName=new Map(channels.map(c=>[channelKey(c.name),c]));
   const bySource=new Set(channels.filter(c=>c.source&&c.kind==="url").map(c=>c.source));
   return entries.map(e=>{const existing=byName.get(channelKey(e.name));let action="add";
@@ -77,8 +83,8 @@ export function mergeSelected(channels,entries,selected,makeChannel,{origin,repl
     const action=annotateEntries([entry],next,{replaceImported})[0].action;
     if(action==="skip"){skipped++;continue}
     const existing=next.find(c=>channelKey(c.name)===channelKey(entry.name));
-    const payload={name:existing?.name||entry.name,group:entry.group,kind:"url",source:entry.source,description:"Nhập từ playlist · chưa kiểm tra nguồn"};
-    const channel={...makeChannel(payload,existing||{}),importedFrom:origin||"m3u"};
+    const payload={name:existing?.name||entry.name,group:entry.group,kind:"url",source:entry.source,description:entry.drmSuspected?"URL có nhãn DRM · chưa kiểm tra; không hỗ trợ giải mã DRM":"Nhập từ playlist · chưa kiểm tra nguồn"};
+    const channel={...makeChannel(payload,existing||{}),importedFrom:origin||"m3u",...(entry.drmSuspected?{drmSuspected:true}:{})};
     if(action==="fill"||action==="update"){
       next[next.findIndex(c=>c.id===existing.id)]=channel;
       if(action==="fill")filled++;else updated++;
@@ -86,6 +92,31 @@ export function mergeSelected(channels,entries,selected,makeChannel,{origin,repl
     else{next.push(channel);added++}
   }
   return {channels:next,added,filled,updated,skipped};
+}
+// Full replacement is explicit and uses every validated entry. Preserve demo
+// and local media channels; old URL records do not survive by omission.
+export function replacePlaylist(channels,entries,makeChannel,{origin}={}){
+  if(!entries.length)throw failure("Không thể thay danh sách bằng playlist rỗng.");
+  const preserved=channels.filter(c=>c.kind!=="url"||c.locked);
+  const previous=channels.filter(c=>c.kind==="url"&&!c.locked);
+  const byName=new Map(previous.map(c=>[channelKey(c.name),c]));
+  const names=new Set(),sources=new Set(),usedIds=new Set(preserved.map(c=>c.id));
+  let updated=0,added=0;
+  const imported=entries.map(e=>{
+    const key=channelKey(e.name);
+    if(!key||!validSource(e.source)||names.has(key)||sources.has(e.source))throw failure("Playlist có kênh lỗi hoặc trùng lặp.");
+    names.add(key);sources.add(e.source);
+    const old=byName.get(key);
+    // Retain matching IDs for clients, but discard old source metadata.
+    const existing=old&&!usedIds.has(old.id)?{id:old.id}:{};
+    const channel={...makeChannel({name:e.name,group:e.group,kind:"url",source:e.source,
+      description:e.drmSuspected?"URL có nhãn DRM · chưa kiểm tra; không hỗ trợ giải mã DRM":"Nhập từ playlist · chưa kiểm tra nguồn"},existing),
+      importedFrom:origin||"m3u",...(e.drmSuspected?{drmSuspected:true}:{})};
+    usedIds.add(channel.id);
+    if(existing.id)updated++;else added++;
+    return channel;
+  });
+  return {channels:[...preserved,...imported],added,updated,removed:previous.length-updated,preserved:preserved.length,total:imported.length};
 }
 export async function fetchGistPlaylist(fetchFn=fetch){
   const signal=AbortSignal.timeout(12000);let url=GIST_RAW;

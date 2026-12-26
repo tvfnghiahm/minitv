@@ -4,9 +4,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { ProcessPool, ProbeManager, StreamManager, envInt } from "./streaming.mjs";
-import { parsePlaylist, annotateEntries, mergeSelected, fetchGistPlaylist, GIST_PAGE, fetchGithubPlaylist, GITHUB_PAGE } from "./playlist.mjs";
+import { parsePlaylist, annotateEntries, mergeSelected, replacePlaylist, fetchGistPlaylist, GIST_PAGE, fetchGithubPlaylist, GITHUB_PAGE, PRESET_ORIGIN } from "./playlist.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = path.resolve(process.env.DATA_DIR || path.join(root,"data"));
@@ -36,13 +36,27 @@ await fs.mkdir(mediaDir,{recursive:true});
 let channels;
 try { channels=JSON.parse(await fs.readFile(dbFile,"utf8")); if(!Array.isArray(channels)) throw Error("Invalid channels database"); }
 catch(e) { if(e.code!=="ENOENT") throw e; channels=seeds; await save(); }
-async function save(){await fs.writeFile(dbFile+".tmp",JSON.stringify(channels,null,2));await fs.rename(dbFile+".tmp",dbFile);}
+async function save(next=channels){await fs.writeFile(dbFile+".tmp",JSON.stringify(next,null,2));await fs.rename(dbFile+".tmp",dbFile);}
 // Calibration channel, available even for existing databases.
 if(!channels.some(c=>c.id==="demo-sync"))channels.push({
   id:"demo-sync",name:"Flash + beep",group:"Demo",kind:"demo",source:"sync",locked:true
 });
 let writeQueue=Promise.resolve();
 function change(fn){const result=writeQueue.then(async()=>{const value=fn();await save();return value});writeQueue=result.catch(()=>{});return result;}
+const revision=()=>createHash("sha256").update(JSON.stringify(channels)).digest("hex");
+function replaceAllChannels(preview){
+  const result=writeQueue.then(async()=>{
+    if(preview.revision!==revision())throw err(409,"Danh sách kênh đã thay đổi; hãy đọc lại preview trước khi thay toàn bộ.");
+    const r=replacePlaylist(channels,preview.entries,validateChannel,{origin:preview.origin});
+    const backup="channels-backup-"+Date.now()+"-"+randomUUID()+".json";
+    // Back up first, then atomically publish the complete replacement on disk.
+    await fs.writeFile(path.join(dataDir,backup),JSON.stringify(channels,null,2),{flag:"wx",mode:0o600});
+    await save(r.channels);channels=r.channels;
+    const {channels:unused,...summary}=r;
+    return {...summary,backup,replaceAll:true,filled:0,skipped:0};
+  });
+  writeQueue=result.catch(()=>{});return result;
+}
 const playlistPreviews=new Map();
 const staticFiles={"/": ["index.html","text/html; charset=utf-8"],"/app.js":["app.js","text/javascript; charset=utf-8"],"/playback.js":["playback.js","text/javascript; charset=utf-8"],"/style.css":["style.css","text/css; charset=utf-8"]};
 function json(res,status,value){res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"});res.end(JSON.stringify(value));}
@@ -179,10 +193,14 @@ const server=http.createServer(async(req,res)=>{
       const parsed=b.mode==="preset"
         ?JSON.parse(await fs.readFile(path.join(root,"presets","all-in-one-iptv.json"),"utf8"))
         :parsePlaylist(isGist?await fetchGistPlaylist():isRepo?await fetchGithubPlaylist():b.text,{gist:isGist,publicSource:isRepo});
-      const id=randomUUID(),origin=isGist?GIST_PAGE:isRepo?GITHUB_PAGE:"m3u";
-      const replaceImported=isRepo&&b.replaceImported===true;
-      playlistPreviews.set(id,{entries:parsed.entries,origin,replaceImported,createdAt:Date.now()});
-      return json(res,200,{id,total:parsed.total,skipped:parsed.skipped,entries:annotateEntries(parsed.entries,channels,{replaceImported}),origin});
+      const id=randomUUID(),origin=b.mode==="preset"?PRESET_ORIGIN:isGist?GIST_PAGE:isRepo?GITHUB_PAGE:"m3u";
+      const replaceAll=b.replaceAll===true;
+      if(replaceAll&&!["preset","paste"].includes(b.mode))throw err(400,"Chỉ thay toàn bộ bằng danh sách có sẵn hoặc file do bạn cung cấp.");
+      if(replaceAll&&(!parsed.entries.length||parsed.entries.length!==parsed.total))throw err(400,"Playlist phải có nguồn hợp lệ, không thiếu hoặc trùng kênh để thay toàn bộ.");
+      const replaceImported=!replaceAll&&isRepo&&b.replaceImported===true;
+      playlistPreviews.set(id,{entries:parsed.entries,origin,replaceImported,replaceAll,revision:revision(),createdAt:Date.now()});
+      return json(res,200,{id,total:parsed.total,skipped:parsed.skipped,entries:annotateEntries(parsed.entries,channels,{replaceImported,replaceAll}),origin,replaceAll,
+        replacingCount:replaceAll?channels.filter(c=>c.kind==="url"&&!c.locked).length:0});
     }
     if(m==="POST"&&p==="/api/playlists/import"){
       const b=await body(req);
@@ -190,7 +208,14 @@ const server=http.createServer(async(req,res)=>{
       if(!preview||Date.now()-preview.createdAt>600000)throw err(404,"Preview đã hết hạn. Hãy tải lại.");
       if(b.authorized!==true)throw err(400,"Cần xác nhận quyền sử dụng nguồn đã chọn.");
       if(!Array.isArray(b.selected)||!b.selected.length||b.selected.length>1000||b.selected.some(id=>typeof id!=="string"||!preview.entries.some(e=>e.id===id)))throw err(400,"Danh sách kênh đã chọn không hợp lệ.");
-      const result=await change(()=>{const r=mergeSelected(channels,preview.entries,b.selected,validateChannel,{origin:preview.origin,replaceImported:preview.replaceImported});channels=r.channels;return {added:r.added,filled:r.filled,updated:r.updated,skipped:r.skipped};});
+      if(preview.replaceAll!==(b.replaceAll===true))throw err(400,"Cần xác nhận đúng chế độ import đã preview.");
+      if(preview.replaceAll&&(new Set(b.selected).size!==preview.entries.length||b.selected.length!==preview.entries.length))throw err(400,"Phải chọn toàn bộ playlist khi thay danh sách.");
+      // Consume replacement previews before queuing a write to prevent replay.
+      if(preview.replaceAll)playlistPreviews.delete(b.previewId);
+      const result=preview.replaceAll?await replaceAllChannels(preview):await change(()=>{
+        const r=mergeSelected(channels,preview.entries,b.selected,validateChannel,{origin:preview.origin,replaceImported:preview.replaceImported});channels=r.channels;
+        return {added:r.added,filled:r.filled,updated:r.updated,skipped:r.skipped};
+      });
       playlistPreviews.delete(b.previewId);
       return json(res,200,result);
     }

@@ -66,7 +66,7 @@ session đã dừng. Tất cả endpoints quản trị vẫn chỉ phù hợp m�
 
 Nguồn: https://github.com/khanh71/All-In-One-IPTV/blob/main/http-iptv.m3u
 
-Snapshot metadata trong `presets/all-in-one-iptv.json`, từ blob SHA `2f958a964e72797cef1e36601e805ba38e723ea4` đọc qua GitHub. 76 mục được đọc; 65 ứng viên (2 VTV, 14 HTV, 49 Địa phương), 11 URL có dấu hiệu DRM trong hostname/path bị loại để không thử bypass. Không có nghĩa 65 kênh đã phát được. Chưa kiểm tra quyền sử dụng hoặc khả năng phát thực tế, không có video/audio được đóng gói.
+Preset `presets/all-in-one-iptv.json` đã được cập nhật từ playlist người dùng cung cấp ngày 2026-12-27: đủ 76 mục (12 VTV, 14 HTV, 50 Địa phương). 11 URL có nhãn DRM được giữ nguyên dưới dạng metadata và đánh dấu cảnh báo; nhãn hostname không chứng minh luồng có hay không có DRM. Không hỗ trợ bypass DRM. Chưa kiểm tra khả năng phát của bất kỳ URL nào. Nút tải mới từ GitHub vẫn là nguồn tuỳ chọn, với bộ lọc URL có nhãn DRM như trước.
 
 1. Bấm **Import M3U**. Preview tự mở với danh sách đã đóng gói, không cần kết nối GitHub.
 2. Lọc nhóm/tên, chọn kênh hoặc bấm **Chọn tất cả hiện tại**. Chỉ chọn nguồn mà bạn có quyền sử dụng và chuyển tiếp.
@@ -80,6 +80,14 @@ API:
 - POST /api/playlists/preview — {mode:"preset"} (snapshot offline), {mode:"github"} (tải repo), hoặc {mode:"paste",text:"..."}; mode "gist" cũ vẫn hỗ trợ để tương thích. Với preset/github, tùy chọn `replaceImported:true` cho phép cập nhật kênh đã nhập.
 - POST /api/playlists/import — {previewId,selected:[entryId,...],authorized:true}. Preview hết hạn sau 10 phút. Kênh chỉ lưu khi chọn và xác nhận.
 
+### Thay toàn bộ danh sách IPTV
+
+Sau khi pull code và restart server, vào **Import M3U → Bản có sẵn → Thay toàn bộ danh sách IPTV**. Preview chọn đủ 76 kênh. Xác nhận quyền sử dụng, nhấn **Thay toàn bộ IPTV** và xác nhận lần nữa.
+
+Backend giữ kênh demo và nguồn file cá nhân, thay các kênh URL cũ bằng đúng toàn bộ playlist, giữ ID kênh cùng tên nếu có và bỏ trạng thái đã kiểm tra cũ. Tạo backup `data/channels-backup-*.json` trước khi ghi database mới, không đưa backup lên Git. Nếu DATA_DIR tùy chỉnh, backup nằm trong thư mục đó. Không ghi đè database khi chỉ pull code hoặc restart. Preview bị từ chối nếu playlist thiếu/trùng mục hoặc database đã thay đổi sau preview.
+
+API: POST /api/playlists/preview với `{mode:"preset",replaceAll:true}`; POST /api/playlists/import với `{previewId,selected:[all IDs],authorized:true,replaceAll:true}`. Có thể dùng mode paste với playlist do bạn cung cấp. Nếu cần rollback, dừng service, copy đúng file backup thành channels.json rồi restart.
+
 ## 2. Test trước, chưa cần mua mạch
 
 1. Mở web, chọn Motion test hoặc Color bars (hình ảnh tổng hợp có chủ đích, không âm thanh).
@@ -87,7 +95,7 @@ API:
 3. Bấm Dừng; chọn **ESP32 · 320 × 240**, phát tiếp. Đây là multipart MJPEG thật, không phải ảnh mockup.
 4. Quan sát profile, CPU, RAM, bitrate và số lượng tiến trình đang phát.
 5. Muốn thêm kênh thật: bấm kênh VTV/HTV chưa có nguồn hoặc Thêm kênh. Điền URL trực tiếp HTTP(S), ví dụ URL HLS (.m3u8) được nhà cung cấp cho phép hoặc file cá nhân. Kiểm tra nguồn, rồi phát.
-6. **Không có URL VTV/HTV thực tế được cài sẵn.** Các tên kênh Việt Nam chỉ là preset cấu hình. Sử dụng nguồn trực tiếp được phép phát lại; không lấy luồng DRM, token trái phép hay trang web nhúng player. Việc xem miễn phí trên một website không tự động cấp quyền restream. Không crawl tự động.
+6. **Danh sách URL có sẵn trong playlist preset; chỉ được ghi vào database sau khi import.** Sử dụng nguồn trực tiếp được phép phát lại; không lấy luồng DRM, token trái phép hay trang web nhúng player. Việc xem miễn phí trên một website không tự động cấp quyền restream. Không crawl tự động.
 7. Có thể test file cá nhân được quyền sử dụng: chép `clip.mp4` vào `media/`, tạo kênh kiểu File với tên `clip.mp4`. File video được loop trong lúc phát.
 
 ## 3. Kỹ thuật
@@ -144,4 +152,4 @@ Tests khởi động backend thật trên port ngẫu nhiên, dùng thư mục d
 
 ### Kết quả kiểm thử tại thời điểm đóng gói
 
-15/15 automated tests pass: frontend HTTP/presets, CRUD, FFmpeg MP4/MJPEG, local synthetic HLS, playlist preview/import, parser, loại URL có dấu hiệu DRM, tải text GitHub mô phỏng, snapshot offline và cập nhật URL có xác nhận. Không mở stream truyền hình bên thứ ba để kiểm thử. Frontend đã kiểm tra cú pháp JS và HTTP; chưa xác minh playback trên browser thực tế.
+Các test hồi quy v0.3 và v0.4 bao gồm: frontend HTTP/presets, CRUD, FFmpeg MP4/MJPEG, local synthetic HLS, playlist preview/import, parser, loại URL có dấu hiệu DRM, tải text GitHub mô phỏng, snapshot offline và cập nhật URL có xác nhận. Không mở stream truyền hình bên thứ ba để kiểm thử. Frontend đã kiểm tra cú pháp JS và HTTP; chưa xác minh playback trên browser thực tế.

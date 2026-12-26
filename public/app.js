@@ -112,19 +112,25 @@ let preview=null,chosen=new Set(),playlistBusy=false,playlistGeneration=0,lastPr
 function resetPlaylist(){
   preview=null;chosen.clear();$("playlistResults").hidden=true;$("playlistError").textContent="";$("playlistRights").checked=false;$("playlistSearch").value="";$("playlistGroup").replaceChildren();$("playlistEntries").replaceChildren();
 }
-function openPlaylist(){playlistGeneration++;playlistBusy=false;resetPlaylist();$("playlistText").value="";$("playlistFile").value="";$("loadPreset").disabled=false;$("loadGithub").disabled=false;$("replaceImported").checked=false;$("parsePlaylist").disabled=false;$("playlistDialog").showModal();fetchPreview("preset")}
+function openPlaylist(){playlistGeneration++;playlistBusy=false;resetPlaylist();$("playlistText").value="";$("playlistFile").value="";$("loadPreset").disabled=false;$("loadGithub").disabled=false;$("replaceImported").checked=false;$("replaceAll").checked=false;$("replaceAll").disabled=false;$("parsePlaylist").disabled=false;$("playlistDialog").showModal();fetchPreview("preset")}
 for(const id of ["importHeader","importManage"])$(id).onclick=openPlaylist;
 $("closePlaylist").onclick=()=>$("playlistDialog").close();
 $("playlistDialog").addEventListener("close",()=>{playlistGeneration++;playlistBusy=false;});
 $("playlistFile").onchange=async()=>{const f=$("playlistFile").files?.[0];if(!f)return;if(f.size>512*1024){$("playlistError").textContent="File lớn hơn 512 KB.";return;}try{$("playlistText").value=await f.text();$("playlistError").textContent=""}catch{$("playlistError").textContent="Không đọc được file."}};
 function visiblePlaylist(){const q=$("playlistSearch").value.trim().toLocaleLowerCase(),group=$("playlistGroup").value;return (preview?.entries||[]).filter(e=>(!group||e.group===group)&&(e.name+" "+e.host+" "+e.group).toLocaleLowerCase().includes(q));}
-function playlistButtons(){$("playlistSelected").textContent=chosen.size+" kênh đã chọn";$("commitPlaylist").disabled=playlistBusy||!preview||chosen.size===0||!$("playlistRights").checked;}
+function playlistButtons(){
+  const replacing=Boolean(preview?.replaceAll);
+  $("playlistSelected").textContent=replacing?"Thay "+preview.replacingCount+" kênh IPTV bằng "+preview.entries.length+" kênh":chosen.size+" kênh đã chọn";
+  $("commitPlaylist").textContent=replacing?"Thay toàn bộ IPTV":"Import kênh đã chọn";
+  $("commitPlaylist").disabled=playlistBusy||!preview||chosen.size===0||!$("playlistRights").checked;
+  $("selectVisible").disabled=replacing;$("clearSelected").disabled=replacing;
+}
 function renderPlaylist(){
   const host=$("playlistEntries");host.replaceChildren();
   const entries=visiblePlaylist();
   for(const e of entries){
-    const row=el("label","playlist-row");const check=el("input");check.type="checkbox";check.disabled=e.action==="skip";check.checked=chosen.has(e.id);check.onchange=()=>{if(check.checked)chosen.add(e.id);else chosen.delete(e.id);playlistButtons()};
-    const info=el("div","playlist-info");info.append(el("strong","",e.name),el("small","",e.group+" · "+e.host));const source=el("small","playlist-url",e.source);source.title=e.source;info.append(source);
+    const row=el("label","playlist-row");const check=el("input");check.type="checkbox";check.disabled=preview.replaceAll||e.action==="skip";check.checked=chosen.has(e.id);check.onchange=()=>{if(check.checked)chosen.add(e.id);else chosen.delete(e.id);playlistButtons()};
+    const info=el("div","playlist-info");info.append(el("strong","",e.name),el("small","",e.group+" · "+e.host));const source=el("small","playlist-url",e.source);source.title=e.source;info.append(source);if(e.drmSuspected)info.append(el("small","muted","URL có nhãn DRM · chưa biết phát được không"));
     const action=el("span","pill",e.action==="skip"?"Đã có nguồn":e.action==="fill"?"Bổ sung URL":e.action==="update"?"Cập nhật URL":"Kênh mới");
     row.append(check,info,action);host.append(row);
   }
@@ -133,22 +139,23 @@ function renderPlaylist(){
 }
 async function fetchPreview(mode){
   if(playlistBusy)return;
-  resetPlaylist();lastPreviewMode=mode;const gen=++playlistGeneration;playlistBusy=true;$("loadPreset").disabled=true;$("loadGithub").disabled=true;$("replaceImported").disabled=true;$("parsePlaylist").disabled=true;$("playlistError").textContent="Đang đọc danh sách…";
+  resetPlaylist();lastPreviewMode=mode;const gen=++playlistGeneration;playlistBusy=true;$("loadPreset").disabled=true;$("loadGithub").disabled=true;$("replaceImported").disabled=true;$("replaceAll").disabled=true;$("parsePlaylist").disabled=true;$("playlistError").textContent="Đang đọc danh sách…";
   try{
-    const b=await api("/api/playlists/preview","POST",mode==="paste"?{mode,text:$("playlistText").value}:{mode,replaceImported:$("replaceImported").checked});
+    const b=await api("/api/playlists/preview","POST",mode==="paste"?{mode,text:$("playlistText").value,replaceAll:$("replaceAll").checked}:{mode,replaceImported:$("replaceImported").checked,replaceAll:$("replaceAll").checked});
     if(gen!==playlistGeneration)return;
-    preview=b;$("playlistError").textContent="";$("playlistResults").hidden=false;
+    preview=b;if(b.replaceAll)chosen=new Set(b.entries.map(e=>e.id));$("playlistError").textContent="";$("playlistResults").hidden=false;
     $("playlistSummary").textContent=b.entries.length+" mục có URL hợp lệ về định dạng / "+b.total+" mục";
-    const x=b.skipped;$("playlistSkipped").textContent="Bỏ qua: "+x.missingUrl+" thiếu URL · "+x.unsupported+" không hỗ trợ · "+x.duplicate+" trùng"+(x.music?" · "+x.music+" kênh nhạc":"")+(x.drm?" · "+x.drm+" URL có dấu hiệu DRM":"")+". Chưa kiểm tra khả năng phát.";
+    const x=b.skipped;$("playlistSkipped").textContent="Bỏ qua: "+x.missingUrl+" thiếu URL · "+x.unsupported+" không hỗ trợ · "+x.duplicate+" trùng"+(x.music?" · "+x.music+" kênh nhạc":"")+(x.drm?" · "+x.drm+" URL có dấu hiệu DRM":"")+". Chưa kiểm tra khả năng phát."+(b.entries.some(e=>e.drmSuspected)?" "+b.entries.filter(e=>e.drmSuspected).length+" URL có nhãn DRM, được giữ nguyên từ playlist; không hỗ trợ bypass.":"");
     const all=el("option","","Tất cả nhóm");all.value="";$("playlistGroup").append(all);
     for(const g of [...new Set(b.entries.map(e=>e.group))]){const opt=el("option","",g);opt.value=g;$("playlistGroup").append(opt)}
     renderPlaylist();
   }catch(e){if(gen===playlistGeneration)$("playlistError").textContent=e.message}
-  finally{if(gen===playlistGeneration){playlistBusy=false;$("loadPreset").disabled=false;$("loadGithub").disabled=false;$("replaceImported").disabled=false;$("parsePlaylist").disabled=false;playlistButtons()}}
+  finally{if(gen===playlistGeneration){playlistBusy=false;$("loadPreset").disabled=false;$("loadGithub").disabled=false;$("replaceAll").disabled=mode==="github";$("replaceImported").disabled=$("replaceAll").checked;$("parsePlaylist").disabled=false;playlistButtons()}}
 }
 $("loadPreset").onclick=()=>fetchPreview("preset");
-$("loadGithub").onclick=()=>fetchPreview("github");
+$("loadGithub").onclick=()=>{$("replaceAll").checked=false;fetchPreview("github")};
 $("replaceImported").onchange=()=>{if(lastPreviewMode!=="paste")fetchPreview(lastPreviewMode)};
+$("replaceAll").onchange=()=>{if($("replaceAll").checked)$("replaceImported").checked=false;fetchPreview(lastPreviewMode==="github"?"preset":lastPreviewMode)};
 $("parsePlaylist").onclick=()=>fetchPreview("paste");
 $("playlistSearch").oninput=renderPlaylist;$("playlistGroup").onchange=renderPlaylist;
 $("selectVisible").onclick=()=>{for(const e of visiblePlaylist())if(e.action!=="skip")chosen.add(e.id);renderPlaylist()};
@@ -156,11 +163,15 @@ $("clearSelected").onclick=()=>{chosen.clear();renderPlaylist()};
 $("playlistRights").onchange=playlistButtons;
 $("commitPlaylist").onclick=async()=>{
   if(!preview||!chosen.size||!$("playlistRights").checked||playlistBusy)return;
+  if(preview.replaceAll&&!confirm("Thay toàn bộ "+preview.replacingCount+" kênh IPTV hiện tại bằng "+preview.entries.length+" kênh trong playlist này? Backend sẽ lưu backup trước."))return;
   playlistBusy=true;playlistButtons();const gen=playlistGeneration;
   try{
-    const result=await api("/api/playlists/import","POST",{previewId:preview.id,selected:[...chosen],authorized:true});
+    const replacing=preview.replaceAll,previewId=preview.id,selectedIds=[...chosen];
+    if(replacing&&playback.active)await halt();
+    if(gen!==playlistGeneration)return;
+    const result=await api("/api/playlists/import","POST",{previewId,selected:selectedIds,authorized:true,replaceAll:replacing});
     await refresh();
-    if(gen===playlistGeneration){$("playlistDialog").close();showWatch();message("Đã import: "+result.added+" kênh mới, "+result.filled+" nguồn được bổ sung, "+(result.updated||0)+" URL cập nhật, "+result.skipped+" bỏ qua. Nguồn chưa được kiểm tra.");}
+    if(gen===playlistGeneration){$("playlistDialog").close();showWatch();message(result.replaceAll?"Đã thay toàn bộ "+result.total+" kênh IPTV. Backup: "+result.backup:"Đã import: "+result.added+" kênh mới, "+result.filled+" nguồn được bổ sung, "+(result.updated||0)+" URL cập nhật, "+result.skipped+" bỏ qua. Nguồn chưa được kiểm tra.");}
   }catch(e){if(gen===playlistGeneration)$("playlistError").textContent=e.message}
   finally{if(gen===playlistGeneration){playlistBusy=false;playlistButtons()}}
 };
