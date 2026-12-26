@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniTV — Live studio</title><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="shell">
+<aside class="sidebar">
+  <a class="brand" href="/"><span class="brand-icon"><svg viewBox="0 0 28 28" fill="none"><rect x="3" y="7" width="22" height="16" rx="4" stroke="currentColor" stroke-width="2"/><path d="m10 3 4 4 4-4m-7 9 6 3.5-6 3.5z" fill="currentColor"/></svg></span><span>mini<span class="accent">tv.</span><small>LOCAL MEDIA</small></span></a>
+  <div class="nav"><button class="nav-btn current" id="navWatch"><span>◉</span> Xem truyền hình</button><button class="nav-btn" id="navManage"><span>☷</span> Quản lý kênh</button></div>
+  <div class="side-caption">DANH SÁCH KÊNH <button id="addSide" title="Thêm kênh">＋</button></div>
+  <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Tìm kênh..." autocomplete="off"></label>
+  <div class="channels" id="channels"></div>
+  <div class="side-bottom"><span class="status-dot" id="serverDot"></span><span>Ubuntu server<small id="serverText">Đang kết nối…</small></span></div>
+</aside>
+<main>
+  <header><div><div class="eyebrow"><span class="status-dot"></span> STREAMING STUDIO</div><h1>Xem truyền hình</h1></div><div class="header-actions"><button class="secondary" id="importHeader">↓ Import M3U</button><button class="secondary" id="addHeader">＋ Thêm kênh</button></div></header>
+  <section class="watch" id="watch">
+    <div class="toolbar"><div class="channel-title"><div class="channel-chip" id="channelChip">MT</div><div><h2 id="title">Motion test</h2><p id="subtitle">Nguồn demo</p></div></div><div class="live" id="playerState">● OFF AIR</div></div>
+    <div class="player" id="player">
+      <video id="video" playsinline controls hidden></video><img id="mjpeg" alt="MJPEG stream" hidden>
+      <div id="placeholder" class="placeholder"><div class="play-icon">▶</div><h3>Sẵn sàng phát</h3><p>Chọn profile rồi bắt đầu stream.</p></div>
+      <div class="player-label"><span id="profileLabel">640 × 360</span><span id="streamFormat">H.264</span></div>
+    </div>
+    <div class="controls"><div class="profile-control"><label for="profile">PROFILE</label><select id="profile"></select></div><div class="buttons"><button class="secondary" id="validate">Kiểm tra nguồn</button><button class="secondary" id="stop" disabled>■ Dừng</button><button class="primary" id="play">▶ Phát kênh</button></div></div>
+    <div id="message" class="message" role="status"></div>
+  </section>
+  <div class="lower-grid" id="metrics">
+    <section class="panel"><div class="panel-title"><h3>Server</h3><span class="pill" id="streamCount">0 / 2 stream</span></div><div class="stat"><span>CPU</span><strong id="cpu">—</strong></div><div class="bar"><i id="cpuBar"></i></div><div class="stat"><span>RAM của máy</span><strong id="ram">—</strong></div><div class="bar"><i id="ramBar"></i></div></section>
+    <section class="panel"><div class="panel-title"><h3>Phiên phát</h3><span class="pill" id="sessionState">Idle</span></div><div class="metric-pair"><div><small>BITRATE</small><strong id="bitrate">—</strong></div><div><small>ĐÃ TRUYỀN</small><strong id="transferred">—</strong></div></div><p class="muted" id="sessionHint">Profile ESP32 cung cấp luồng ảnh MJPEG không âm thanh.</p><button class="text-button" id="copyStream">Tạo URL cho ESP32 ↗</button></section>
+  </div>
+  <section id="manage" class="panel" hidden><div class="panel-title"><h3>Quản lý nguồn phát</h3><div class="header-actions"><button class="secondary" id="importManage">↓ Import M3U</button><button class="primary" id="addManage">＋ Thêm kênh</button></div></div><p class="muted">Chỉ thêm nguồn truyền hình/video mà mày được phép truy cập và phát lại. Các kênh Việt Nam có sẵn chỉ là mẫu cấu hình.</p><div id="manageList"></div></section>
+  <footer>MiniTV v0.3 · Self-hosted prototype <span>FFmpeg / Node.js</span></footer>
+</main>
+</div>
+<dialog id="editor"><form id="form"><div class="panel-title"><h2 id="editorTitle">Thêm kênh</h2><button type="button" class="close" id="closeEditor" aria-label="Đóng">×</button></div>
+<label>Tên kênh<input name="name" required maxlength="80" placeholder="Kênh của tôi"></label>
+<label>Nhóm<input name="group" maxlength="60" placeholder="VTV / HTV / Cá nhân"></label>
+<label>Loại nguồn<select name="kind"><option value="url">URL video HTTP(S) / HLS</option><option value="file">File trong thư mục media/</option></select></label>
+<label>Nguồn phát<input name="source" placeholder="https://…/index.m3u8" maxlength="2048"><small id="sourceHint">Dán URL stream trực tiếp đã được cấp quyền, không phải URL trang web.</small></label>
+<label>Mô tả<input name="description" maxlength="160" placeholder="Tuỳ chọn"></label>
+<div class="editor-actions"><button class="secondary" type="button" id="cancelEditor">Hủy</button><button class="primary" type="submit">Lưu kênh</button></div><p id="formError" class="error" role="alert"></p></form></dialog>
+<dialog id="playlistDialog" class="playlist-dialog">
+  <div class="panel-title"><div><h2>Import playlist</h2><p class="muted">Nhập danh sách kênh IPTV (.m3u hoặc .m3u8)</p></div><button type="button" id="closePlaylist" class="close" aria-label="Đóng">×</button></div>
+  <div class="import-source">
+    <div><strong>All-In-One-IPTV · http-iptv.m3u</strong><p class="muted">Bản danh sách đã có sẵn trong project. Tải mới từ GitHub khi cần.</p><a href="https://github.com/khanh71/All-In-One-IPTV/blob/main/http-iptv.m3u" target="_blank" rel="noopener noreferrer">Xem nguồn ↗</a></div>
+    <div class="source-actions"><button id="loadPreset" class="primary">Bản có sẵn</button><button id="loadGithub" class="secondary">Tải mới từ GitHub</button></div>
+  </div>
+  <label class="rights"><input id="replaceImported" type="checkbox"> Cập nhật URL cho kênh từng import, giữ nguyên kênh tạo thủ công.</label>
+  <details class="import-fallback"><summary>Hoặc nhập file / dán nội dung playlist</summary><input id="playlistFile" type="file" accept=".m3u,.m3u8,.txt,text/plain,application/vnd.apple.mpegurl"><textarea id="playlistText" rows="5" placeholder="#EXTM3U&#10;#EXTINF:-1 group-title=&quot;Demo&quot;,Kênh của tôi&#10;https://example.com/stream.m3u8"></textarea><button id="parsePlaylist" class="secondary">Đọc playlist</button></details>
+  <p id="playlistError" class="error" role="alert"></p>
+  <section id="playlistResults" hidden>
+    <div class="playlist-summary"><strong id="playlistSummary"></strong><p id="playlistSkipped" class="muted"></p></div>
+    <div class="playlist-filters"><input id="playlistSearch" type="search" placeholder="Tìm kênh hoặc nhà cung cấp..."><select id="playlistGroup"></select><button type="button" class="secondary" id="selectVisible">Chọn tất cả hiện tại</button><button type="button" class="secondary" id="clearSelected">Bỏ chọn</button></div>
+    <div id="playlistEntries" class="playlist-entries"></div>
+    <label class="rights"><input id="playlistRights" type="checkbox"> Tôi có quyền sử dụng và chuyển tiếp các nguồn đã chọn.</label>
+    <div class="editor-actions"><span id="playlistSelected" class="muted"></span><button class="primary" id="commitPlaylist" disabled>Import kênh đã chọn</button></div>
+  </section>
+</dialog>
+<script type="module" src="/app.js"></script>
+</body></html>

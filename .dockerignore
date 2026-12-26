@@ -1,0 +1,6 @@
+.git
+data
+media
+tests
+node_modules
+*.zip

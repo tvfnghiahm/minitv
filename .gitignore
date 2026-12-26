@@ -1,0 +1,4 @@
+data/channels.json
+media/*
+!media/.gitkeep
+*.log

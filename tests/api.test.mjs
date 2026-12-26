@@ -1,0 +1,78 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtemp, rm, writeFile, readFile, mkdir } from "node:fs/promises";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import net from "node:net";
+let base, proc, dir;
+async function api(p,method="GET",data){const r=await fetch(base+p,{method,headers:data?{"Content-Type":"application/json"}:{},body:data?JSON.stringify(data):undefined});return {status:r.status,data:await r.json()};}
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+before(async()=>{
+  dir=await mkdtemp(path.join(tmpdir(),"minitv-test-"));
+  const port=await new Promise((resolve,reject)=>{const s=net.createServer();s.on("error",reject);s.listen(0,"127.0.0.1",()=>{const p=s.address().port;s.close(()=>resolve(p))})});
+  base="http://127.0.0.1:"+port;
+  proc=spawn(process.execPath,["server.mjs"],{env:{...process.env,DATA_DIR:dir,MEDIA_DIR:dir,HOST:"127.0.0.1",PORT:String(port)},stdio:["ignore","pipe","pipe"]});
+  proc.stderr.on("data",x=>process.stderr.write(x));
+  for(let i=0;i<60;i++){try{if((await api("/api/system")).status===200)return}catch{}await delay(100)}
+  throw Error("Server did not start");
+});
+after(async()=>{proc?.kill();await delay(200);if(dir)await rm(dir,{recursive:true,force:true})});
+test("frontend and seeded channels",async()=>{const r=await fetch(base);assert.equal(r.status,200);assert.match(await r.text(),/MiniTV/);const {data}=await api("/api/channels");assert(data.some(x=>x.id==="demo-motion"));assert(data.some(x=>x.name==="VTV1"&&!x.source));});
+test("CRUD and validation",async()=>{let r=await api("/api/channels","POST",{name:"Local clip",kind:"file",source:"missing.mp4"});assert.equal(r.status,201);const id=r.data.id;assert.equal((await api("/api/channels/"+id+"/validate","POST",{})).status,400);assert.equal((await api("/api/channels/"+id,"PUT",{name:"Renamed",kind:"url",source:""})).data.name,"Renamed");assert.equal((await api("/api/channels","POST",{name:"X",kind:"file",source:"../bad.mp4"})).status,400);assert.equal((await api("/api/channels/"+id,"DELETE")).status,200);assert.equal((await api("/api/channels/"+id)).status,404);assert.equal((await api("/api/channels/demo-motion","DELETE")).status,400);});
+async function capture(profile,limit){
+  const {status,data:s}=await api("/api/sessions","POST",{channelId:"demo-motion",profile});assert.equal(status,201);
+  const ac=new AbortController();const timer=setTimeout(()=>ac.abort(),12000);
+  let buffer=Buffer.alloc(0);
+  try{const r=await fetch(base+s.url,{signal:ac.signal});assert.equal(r.status,200);const reader=r.body.getReader();while(buffer.length<limit){const {value,done}=await reader.read();if(done)break;buffer=Buffer.concat([buffer,Buffer.from(value)])}await reader.cancel();}finally{clearTimeout(timer);ac.abort();await api("/api/sessions/"+s.id,"DELETE");}
+  for(let i=0;i<30;i++){if((await api("/api/system")).data.activeStreams===0)break;await delay(100)}
+  assert.equal((await api("/api/system")).data.activeStreams,0);
+  return buffer;
+}
+test("real FFmpeg fragmented MP4 output, valid H.264 640x360", {timeout:20000},async()=>{
+  const b=await capture("web",70000);assert(b.includes(Buffer.from("ftyp")));assert(b.includes(Buffer.from("moov")));assert(b.includes(Buffer.from("moof")));
+  const file=path.join(dir,"capture.mp4");await writeFile(file,b);const r=spawnSync("ffprobe",["-v","error","-show_entries","stream=codec_name,width,height,profile,level","-of","json",file],{encoding:"utf8"});assert.equal(r.status,0,r.stderr);const v=JSON.parse(r.stdout).streams[0];assert.equal(v.codec_name,"h264");assert.equal(v.width,640);assert.equal(v.height,360);assert.equal(v.level,31);
+  // Real decode of at least one captured frame.
+  const decode=spawnSync("ffmpeg",["-v","error","-i",file,"-frames:v","1","-f","null","-"],{encoding:"utf8"});assert.equal(decode.status,0,decode.stderr);
+});
+test("real multipart MJPEG output, 320x240 JPEG and cleanup",{timeout:20000},async()=>{
+  const b=await capture("esp32-standard",100000);assert(b.includes(Buffer.from("--minitvframe")));assert(b.includes(Buffer.from("Content-type: image/jpeg")));const start=b.indexOf(Buffer.from([0xff,0xd8])),end=b.indexOf(Buffer.from([0xff,0xd9]),start);assert(start>=0&&end>start);
+  const file=path.join(dir,"frame.jpg");await writeFile(file,b.subarray(start,end+2));const r=spawnSync("ffprobe",["-v","error","-show_entries","stream=width,height,codec_name","-of","json",file],{encoding:"utf8"});assert.equal(r.status,0,r.stderr);assert.deepEqual(JSON.parse(r.stdout).streams[0],{codec_name:"mjpeg",width:320,height:240});
+});
+test("unconfigured channel cannot create stream",async()=>{assert.equal((await api("/api/sessions","POST",{channelId:"vn-0",profile:"web"})).status,400)});
+
+test("authorized local HLS input -> FFmpeg -> MP4", {timeout:25000},async()=>{
+  const hls=path.join(dir,"hls");await mkdir(hls);
+  const generated=spawnSync("ffmpeg",["-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=320x180:rate=25","-t","4","-c:v","libx264","-threads","2","-g","25","-sc_threshold","0","-an","-f","hls","-hls_time","1","-hls_list_size","0",path.join(hls,"index.m3u8")],{encoding:"utf8"});assert.equal(generated.status,0,generated.stderr);
+  const input=http.createServer(async(req,res)=>{const name=req.url.slice(1);if(!/^index(?:[0-9]+\.ts|\.m3u8)$/.test(name)){res.writeHead(404);return res.end()}try{const data=await readFile(path.join(hls,name));res.writeHead(200,{"Content-Type":name.endsWith(".ts")?"video/mp2t":"application/vnd.apple.mpegurl"});res.end(data)}catch{res.writeHead(404);res.end()}});
+  await new Promise(r=>input.listen(0,"127.0.0.1",r));
+  try{
+    const c=(await api("/api/channels","POST",{name:"Authorized HLS test",kind:"url",source:"http://127.0.0.1:"+input.address().port+"/index.m3u8"})).data;
+    const check=await api("/api/channels/"+c.id+"/validate","POST",{});assert.equal(check.status,200);assert.equal(check.data.width,320);
+    const s=await api("/api/sessions","POST",{channelId:c.id,profile:"web"});assert.equal(s.status,201);
+    const resp=await fetch(base+s.data.url,{signal:AbortSignal.timeout(15000)});assert.equal(resp.status,200);
+    const b=Buffer.from(await resp.arrayBuffer());assert(b.includes(Buffer.from("moof")));const output=path.join(dir,"hlsout.mp4");await writeFile(output,b);
+    const probe=spawnSync("ffprobe",["-v","error","-show_entries","stream=codec_name,width,height","-of","json",output],{encoding:"utf8"});assert.equal(probe.status,0,probe.stderr);assert.equal(JSON.parse(probe.stdout).streams[0].width,640);
+    await api("/api/sessions/"+s.data.id,"DELETE");
+  }finally{input.closeAllConnections();await new Promise(r=>input.close(r))}
+});
+test("playlist API preview/import, authorization, fill and duplicate preservation",async()=>{
+  const playlist="#EXTM3U\n#EXTINF:-1 group-title=\"VTV\",VTV1\nhttps://example.test/vtv1.m3u8\n#EXTINF:-1 group-title=\"Local\",Test channel\nhttps://example.test/local.m3u8\n#EXTINF:-1,Missing\n";
+  const prev=await api("/api/playlists/preview","POST",{mode:"paste",text:playlist});assert.equal(prev.status,200);assert.equal(prev.data.total,3);assert.equal(prev.data.skipped.missingUrl,1);assert.deepEqual(prev.data.entries.map(x=>x.action),["fill","add"]);
+  const ids=prev.data.entries.map(x=>x.id);
+  assert.equal((await api("/api/playlists/import","POST",{previewId:prev.data.id,selected:ids,authorized:false})).status,400);
+  assert.equal((await api("/api/playlists/import","POST",{previewId:prev.data.id,selected:["not-present"],authorized:true})).status,400);
+  const imported=await api("/api/playlists/import","POST",{previewId:prev.data.id,selected:ids,authorized:true});assert.equal(imported.status,200);assert.deepEqual(imported.data,{added:1,filled:1,updated:0,skipped:0});
+  const channel=(await api("/api/channels/vn-0")).data;assert.equal(channel.source,"https://example.test/vtv1.m3u8");assert.equal(channel.importedFrom,"m3u");
+  const again=await api("/api/playlists/preview","POST",{mode:"paste",text:playlist});assert.deepEqual(again.data.entries.map(x=>x.action),["skip","skip"]);
+  assert.equal((await api("/api/playlists/preview","POST",{mode:"paste",text:"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nx.ts"})).status,400);
+});
+
+test("bundled public playlist loads offline and updates opted-in imported links",async()=>{
+  const p=await api("/api/playlists/preview","POST",{mode:"preset",replaceImported:true});assert.equal(p.status,200);
+  assert.equal(p.data.total,76);assert.equal(p.data.entries.length,65);assert.equal(p.data.skipped.drm,11);
+  const vtv1=p.data.entries.find(e=>e.name==="VTV1");assert(vtv1);assert.equal(vtv1.action,"update");
+  const r=await api("/api/playlists/import","POST",{previewId:p.data.id,selected:[vtv1.id],authorized:true});
+  assert.equal(r.status,200);assert.equal(r.data.updated,1);const c=(await api("/api/channels/vn-0")).data;assert.equal(c.source,vtv1.source);assert.equal(c.importedFrom,"https://github.com/khanh71/All-In-One-IPTV/blob/main/http-iptv.m3u");
+});
