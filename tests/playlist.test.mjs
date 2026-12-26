@@ -42,3 +42,10 @@ test("opt-in replace updates imported URL but leaves manually configured channel
   assert.deepEqual(annotateEntries(entries,old,{replaceImported:true}).map(e=>e.action),["update","skip"]);
   const m=mergeSelected(old,entries,["1","2"],(p,e)=>({id:e.id,...p}),{replaceImported:true,origin:"new"});assert.equal(m.updated,1);assert.equal(m.skipped,1);assert.equal(m.channels[0].id,"a");assert.equal(m.channels[0].source,entries[0].source);assert.equal(m.channels[1].source,old[1].source);
 });
+
+
+test("user-provided URLs with a DRM label are retained as metadata, not fetched",()=>{
+  const raw="#EXTM3U\n#EXTINF:-1 group-title=\"VTV\",Example\nhttps://drm.example.test/live.m3u8";
+  const r=parsePlaylist(raw);assert.equal(r.entries.length,1);assert.equal(r.entries[0].drmSuspected,true);
+  assert.equal(r.entries[0].source,"https://drm.example.test/live.m3u8");
+});

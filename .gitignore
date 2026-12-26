@@ -2,3 +2,5 @@ data/channels.json
 media/*
 !media/.gitkeep
 *.log
+
+data/channels-backup-*.json

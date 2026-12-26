@@ -27,7 +27,7 @@
     <div id="message" class="message" role="status"></div>
   </section>
   <div class="lower-grid" id="metrics">
-    <section class="panel"><div class="panel-title"><h3>Server</h3><span class="pill" id="streamCount">0 / 2 stream</span></div><div class="stat"><span>CPU</span><strong id="cpu">—</strong></div><div class="bar"><i id="cpuBar"></i></div><div class="stat"><span>RAM của máy</span><strong id="ram">—</strong></div><div class="bar"><i id="ramBar"></i></div></section>
+    <section class="panel"><div class="panel-title"><h3>Server</h3><span class="pill" id="streamCount">0 / 2 stream</span></div><p class="muted" id="probeCount">0 probe · 0 queued</p><div class="stat"><span>CPU</span><strong id="cpu">—</strong></div><div class="bar"><i id="cpuBar"></i></div><div class="stat"><span>RAM của máy</span><strong id="ram">—</strong></div><div class="bar"><i id="ramBar"></i></div></section>
     <section class="panel"><div class="panel-title"><h3>Phiên phát</h3><span class="pill" id="sessionState">Idle</span></div><div class="metric-pair"><div><small>BITRATE</small><strong id="bitrate">—</strong></div><div><small>ĐÃ TRUYỀN</small><strong id="transferred">—</strong></div></div><p class="muted" id="sessionHint">Profile ESP32 cung cấp luồng ảnh MJPEG không âm thanh.</p><button class="text-button" id="copyStream">Tạo URL cho ESP32 ↗</button></section>
   </div>
   <section id="manage" class="panel" hidden><div class="panel-title"><h3>Quản lý nguồn phát</h3><div class="header-actions"><button class="secondary" id="importManage">↓ Import M3U</button><button class="primary" id="addManage">＋ Thêm kênh</button></div></div><p class="muted">Chỉ thêm nguồn truyền hình/video mà mày được phép truy cập và phát lại. Các kênh Việt Nam có sẵn chỉ là mẫu cấu hình.</p><div id="manageList"></div></section>
@@ -44,9 +44,10 @@
 <dialog id="playlistDialog" class="playlist-dialog">
   <div class="panel-title"><div><h2>Import playlist</h2><p class="muted">Nhập danh sách kênh IPTV (.m3u hoặc .m3u8)</p></div><button type="button" id="closePlaylist" class="close" aria-label="Đóng">×</button></div>
   <div class="import-source">
-    <div><strong>All-In-One-IPTV · http-iptv.m3u</strong><p class="muted">Bản danh sách đã có sẵn trong project. Tải mới từ GitHub khi cần.</p><a href="https://github.com/khanh71/All-In-One-IPTV/blob/main/http-iptv.m3u" target="_blank" rel="noopener noreferrer">Xem nguồn ↗</a></div>
+    <div><strong>Danh sách IPTV mới · 76 kênh</strong><p class="muted">Bản từ playlist bạn cung cấp, gồm 12 kênh VTV. Chưa kiểm tra khả năng phát. GitHub là nguồn tuỳ chọn khác.</p><a href="https://github.com/khanh71/All-In-One-IPTV/blob/main/http-iptv.m3u" target="_blank" rel="noopener noreferrer">Xem nguồn ↗</a></div>
     <div class="source-actions"><button id="loadPreset" class="primary">Bản có sẵn</button><button id="loadGithub" class="secondary">Tải mới từ GitHub</button></div>
   </div>
+  <label class="rights"><input id="replaceAll" type="checkbox"> Thay toàn bộ danh sách IPTV bằng playlist mới (giữ demo và file cá nhân; tự tạo backup).</label>
   <label class="rights"><input id="replaceImported" type="checkbox"> Cập nhật URL cho kênh từng import, giữ nguyên kênh tạo thủ công.</label>
   <details class="import-fallback"><summary>Hoặc nhập file / dán nội dung playlist</summary><input id="playlistFile" type="file" accept=".m3u,.m3u8,.txt,text/plain,application/vnd.apple.mpegurl"><textarea id="playlistText" rows="5" placeholder="#EXTM3U&#10;#EXTINF:-1 group-title=&quot;Demo&quot;,Kênh của tôi&#10;https://example.com/stream.m3u8"></textarea><button id="parsePlaylist" class="secondary">Đọc playlist</button></details>
   <p id="playlistError" class="error" role="alert"></p>
