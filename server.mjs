@@ -5,7 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { ProcessPool, ProbeManager, StreamManager, envInt } from "./streaming.mjs";
 import { parsePlaylist, annotateEntries, mergeSelected, fetchGistPlaylist, GIST_PAGE, fetchGithubPlaylist, GITHUB_PAGE } from "./playlist.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -14,11 +14,16 @@ const mediaDir = path.resolve(process.env.MEDIA_DIR || path.join(root,"media"));
 const dbFile = path.join(dataDir,"channels.json");
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 3000);
-const MAX_STREAMS = 2;
+const MAX_STREAMS = envInt("MAX_STREAMS",2,1,16);
+const MAX_PROBES = envInt("MAX_PROBES",2,1,8);
+const MAX_PENDING = envInt("MAX_PENDING",8,0,64);
+const STREAM_WAIT_MS = envInt("STREAM_WAIT_MS",5000,100,30000);
+const FFMPEG_THREADS = envInt("FFMPEG_THREADS",2,1,8);
 const profiles = {
   web: { name:"Web · 640 × 360", width:640, height:360, fps:25, format:"mp4" },
   "esp32-mini": {name:"ESP32 · 240 × 240",width:240,height:240,fps:15,format:"mjpeg"},
   "esp32-standard": {name:"ESP32 · 320 × 240",width:320,height:240,fps:20,format:"mjpeg"},
+  "esp32-low": {name:"ESP32 · 320 × 240 low FPS",width:320,height:240,fps:12,format:"mjpeg"},
   "esp32-large": {name:"ESP32 · 480 × 320",width:480,height:320,fps:15,format:"mjpeg"}
 };
 const seeds = [
@@ -38,10 +43,8 @@ if(!channels.some(c=>c.id==="demo-sync"))channels.push({
 });
 let writeQueue=Promise.resolve();
 function change(fn){const result=writeQueue.then(async()=>{const value=fn();await save();return value});writeQueue=result.catch(()=>{});return result;}
-const sessions=new Map();
 const playlistPreviews=new Map();
-let active=0;
-const staticFiles={"/": ["index.html","text/html; charset=utf-8"],"/app.js":["app.js","text/javascript; charset=utf-8"],"/style.css":["style.css","text/css; charset=utf-8"]};
+const staticFiles={"/": ["index.html","text/html; charset=utf-8"],"/app.js":["app.js","text/javascript; charset=utf-8"],"/playback.js":["playback.js","text/javascript; charset=utf-8"],"/style.css":["style.css","text/css; charset=utf-8"]};
 function json(res,status,value){res.writeHead(status,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"});res.end(JSON.stringify(value));}
 function err(status,message){return Object.assign(new Error(message),{status});}
 function channelFor(id){const channel=channels.find(x=>x.id===id);if(!channel)throw err(404,"Không tìm thấy kênh.");return channel;}
@@ -73,29 +76,12 @@ async function input(channel, realtime=true){
   }
   return ["-rw_timeout","10000000","-protocol_whitelist","http,https,tcp,tls,crypto","-i",channel.source];
 }
-async function probe(channel){
-  if(channel.kind==="demo")return {hasVideo:true,hasAudio:channel.source==="sync",width:channel.source==="sync"?320:640,height:channel.source==="sync"?240:360,codec:"synthetic"};
-  const args=await input(channel,false);
-  const result=await new Promise((resolve,reject)=>{
-    const proc=spawn("ffprobe",["-v","error",...args,"-show_entries","stream=codec_type,codec_name,width,height","-of","json"],{stdio:["ignore","pipe","pipe"]});
-    let out="",error="",timedOut=false;
-    proc.stdout.on("data",b=>{if(out.length<100000)out+=b});
-    proc.stderr.on("data",b=>{if(error.length<10000)error+=b});
-    const timer=setTimeout(()=>{timedOut=true;proc.kill("SIGKILL")},14000);
-    proc.on("error",e=>{clearTimeout(timer);reject(err(503,"Không chạy được ffprobe: "+e.code))});
-    proc.on("close",code=>{clearTimeout(timer);if(timedOut)reject(err(504,"Nguồn không phản hồi trong 14 giây."));else if(code!==0)reject(err(422,"Không đọc được nguồn video. Kiểm tra URL, quyền truy cập hoặc định dạng."));else{try{resolve(JSON.parse(out))}catch{reject(err(422,"Không phân tích được nguồn."))}}});
-  });
-  const video=result.streams?.find(s=>s.codec_type==="video");
-  if(!video)throw err(422,"Nguồn không có video.");
-  return {hasVideo:true,hasAudio:result.streams.some(s=>s.codec_type==="audio"),width:video.width,height:video.height,codec:video.codec_name};
-}
 function publicSession(s){return {
   audio:s.pcm?{url:"/stream/"+s.id+"/audio.pcm",format:"s16le",rate:16000,channels:1}:undefined,
-  id:s.id,channelId:s.channel.id,profile:s.profile,sourceInfo:s.sourceInfo,status:s.status,bytes:s.bytes,startedAt:s.startedAt,error:s.error||null,url:"/stream/"+s.id+(s.profile.format==="mp4"?"/video.mp4":"/video.mjpeg"),mime:s.profile.format==="mp4"?'video/mp4; codecs="avc1.42C01F'+(s.sourceInfo.hasAudio?', mp4a.40.2':'')+'"':"multipart/x-mixed-replace"};}
+  id:s.id,channelId:s.channel.id,profile:s.profile,sourceInfo:s.sourceInfo,status:s.status,bytes:s.bytes,startedAt:s.startedAt,error:s.error||null,url:"/stream/"+s.id+(s.profile.format==="mp4"?"/video.mp4":"/video.mjpeg"),mime:s.profile.format==="mp4"?'video/mp4; codecs="avc1.42C01F'+(s.sourceInfo?.hasAudio?', mp4a.40.2':'')+'"':"multipart/x-mixed-replace"};}
 function finishPCM(s){
   if(s.audio&&!s.audio.writableEnded)s.audio.end();
 }
-function stop(s){finishPCM(s);if(s.status==="stopped")return;s.status="stopped";s.endedAt=Date.now();if(s.proc&&!s.proc.killed){s.proc.kill("SIGTERM");const p=s.proc;setTimeout(()=>{if(p.exitCode===null&&p.signalCode===null)p.kill("SIGKILL")},1500).unref();}if(s.res&&!s.res.writableEnded)s.res.end();}
 // FFmpeg emits constant-rate frames starting at zero. Parse by length so
 // a JPEG containing header-like bytes cannot acquire a second timestamp.
 function timestamp(fps){
@@ -126,7 +112,7 @@ function attachPCM(res,s){
   res.flushHeaders();
   const pipe=s.proc.stdio[3];
   const detach=()=>{pipe.unpipe(res);pipe.resume();};
-  res.on("close",detach);
+  res.once("close",detach);
   res.on("timeout",()=>res.destroy());
   res.setTimeout(3000);
   pipe.pipe(res);
@@ -134,47 +120,49 @@ function attachPCM(res,s){
 function streamArgs(s,args){
   const p=s.profile;
   const filter="scale="+p.width+":"+p.height+":force_original_aspect_ratio=decrease:force_divisible_by=2,pad="+p.width+":"+p.height+":(ow-iw)/2:(oh-ih)/2,fps="+p.fps+(s.pcm?":start_time=0":"");
-  const base=["-hide_banner","-loglevel","warning","-nostdin",...args,"-map","0:v:0","-vf",filter,"-threads","2"];
+  const base=["-hide_banner","-loglevel","warning","-nostdin",...args,"-map","0:v:0","-vf",filter,"-threads",String(FFMPEG_THREADS)];
   if(p.format==="mjpeg")return [...base,"-an","-c:v","mjpeg","-q:v","7","-pix_fmt","yuvj420p","-f","mpjpeg","-boundary_tag","minitvframe","pipe:1",
     ...(s.pcm?["-map","0:a:0","-af","aresample=16000:async=1:first_pts=0",
       "-ac","1","-ar","16000","-c:a","pcm_s16le","-f","s16le","pipe:3"]:[])];
   return [...base,...(s.sourceInfo.hasAudio?["-map","0:a:0","-c:a","aac","-b:a","96k","-ac","2","-ar","44100"]:["-an"]),"-c:v","libx264","-preset","veryfast","-tune","zerolatency","-profile:v","baseline","-level","3.1","-pix_fmt","yuv420p","-g",String(p.fps),"-keyint_min",String(p.fps),"-sc_threshold","0","-movflags","+frag_keyframe+empty_moov+default_base_moof","-frag_duration","1000000","-f","mp4","pipe:1"];
 }
-async function stream(req,res,s,extension){
-  if(extension==="audio.pcm")return attachPCM(res,s);
-  if(s.status!=="ready")throw err(409,"Session không còn sẵn sàng. Hãy phát lại.");
-  if(extension!==(s.profile.format==="mp4"?"video.mp4":"video.mjpeg"))throw err(404,"Định dạng không tồn tại.");
-  if(active>=MAX_STREAMS)throw err(429,"Đã đạt giới hạn 2 stream đồng thời.");
-  const args=await input(s.channel);
-  if(s.pcm&&s.channel.kind==="url")args.unshift("-re");
-  if(s.status!=="ready"||active>=MAX_STREAMS)throw err(409,"Session đã thay đổi.");
-  active++;s.status="streaming";s.startedAt=Date.now();s.res=res;
-  let released=false;const release=()=>{if(!released){active--;released=true;}};
-  const proc=spawn("ffmpeg",streamArgs(s,args),{stdio:["ignore","pipe","pipe",s.pcm?"pipe":"ignore"]});s.proc=proc;
-  if(s.pcm&&proc.stdio?.[3]){
+function connectVideo(s,res,proc,onError){
+  if(s.pcm&&proc.stdio[3]){
     const pipe=proc.stdio[3];
-    pipe.on("error",()=>finishPCM(s));
-    // Keep sample zero until the companion GET. Abandon it on timeout.
-    setTimeout(()=>{
-      if(!s.audio){s.expired=true;pipe.resume();}
-    },4000).unref();
+    pipe.on("error",onError);
+    s.audioTimer=setTimeout(()=>{if(!s.audio){s.expired=true;pipe.resume();}},4000);
+    s.audioTimer.unref();
   }
-  let timer=setTimeout(()=>{s.error="Không nhận được frame trong 18 giây.";stop(s)},18000);
-  let logs="";
-  proc.stderr.on("data",b=>{logs=(logs+b).slice(-2000)});
-  proc.stdout.on("data",b=>{s.bytes+=b.length;clearTimeout(timer);timer=setTimeout(()=>{s.error="Nguồn bị gián đoạn.";stop(s)},18000).unref();});
-  proc.on("error",()=>{s.error="Không chạy được FFmpeg.";clearTimeout(timer);release();stop(s);});
-  proc.on("close",code=>{finishPCM(s);clearTimeout(timer);release();if(s.status!=="stopped"&&code!==0){s.status="error";s.error="FFmpeg không thể phát nguồn video.";s.endedAt=Date.now();console.warn("Stream failed",s.id,logs.replace(/https?:\/\/[^\s]+/g,"[URL]"));}else if(s.status!=="stopped"){s.status="ended";s.endedAt=Date.now();}if(!res.writableEnded)res.end();});
-  res.on("close",()=>{clearTimeout(timer);stop(s)});
   res.writeHead(200,{"Content-Type":s.profile.format==="mp4"?"video/mp4":"multipart/x-mixed-replace; boundary=minitvframe","Cache-Control":"no-store, no-cache, must-revalidate","X-Accel-Buffering":"no","Connection":"keep-alive"});
   res.flushHeaders();
   if(s.pcm){
     const timed=timestamp(s.profile.fps);
-    timed.on("error",()=>stop(s));
+    s.transform=timed;
+    timed.on("error",onError);
     proc.stdout.pipe(timed).pipe(res);
   }else proc.stdout.pipe(res);
 }
-const cleanup=setInterval(()=>{const now=Date.now();for(const [id,preview] of playlistPreviews){if(now-preview.createdAt>600000)playlistPreviews.delete(id);}for(const [id,s] of sessions){if(s.status==="ready"&&now-s.createdAt>60000){stop(s);}if(s.endedAt&&now-s.endedAt>60000)sessions.delete(id);}},15000);cleanup.unref();
+const probes=new ProbeManager({
+  pool:new ProcessPool({limit:MAX_PROBES,maxPending:MAX_PENDING,waitMs:STREAM_WAIT_MS}),
+  input,ttlMs:envInt("PROBE_TTL_MS",120000,1000,3600000),
+  timeoutMs:envInt("PROBE_TIMEOUT_MS",14000,100,120000)
+});
+const streams=new StreamManager({
+  pool:new ProcessPool({limit:MAX_STREAMS,maxPending:MAX_PENDING,waitMs:STREAM_WAIT_MS}),
+  probes,input,args:streamArgs,connect:connectVideo,finishAudio:finishPCM,
+  maxSessions:envInt("MAX_SESSIONS",32,1,256),
+  readyTtl:envInt("READY_TTL_MS",60000,1000,300000),
+  stallMs:envInt("STREAM_STALL_MS",18000,1000,120000),
+  log:(event,s)=>console.log(JSON.stringify({event,sessionId:s.id,clientId:s.clientId,channelId:s.channel.id,profile:s.profile.key,status:s.status}))
+});
+function requestSignal(req,res){
+  const controller=new AbortController();
+  const disconnect=()=>{if(!res.writableFinished)controller.abort();};
+  res.once("close",disconnect);
+  if(req.aborted||res.destroyed)controller.abort();
+  return controller.signal;
+}
+const cleanup=setInterval(()=>{const now=Date.now();for(const [id,preview] of playlistPreviews)if(now-preview.createdAt>600000)playlistPreviews.delete(id);},15000);cleanup.unref();
 let cpu=0;let prev=os.cpus().reduce((a,c)=>[a[0]+c.times.idle,a[1]+Object.values(c.times).reduce((x,y)=>x+y,0)],[0,0]);
 setInterval(()=>{const next=os.cpus().reduce((a,c)=>[a[0]+c.times.idle,a[1]+Object.values(c.times).reduce((x,y)=>x+y,0)],[0,0]);cpu=Math.round(100*(1-(next[0]-prev[0])/Math.max(1,next[1]-prev[1])));prev=next;},1000).unref();
 const server=http.createServer(async(req,res)=>{
@@ -208,23 +196,47 @@ const server=http.createServer(async(req,res)=>{
     }
     if(m==="GET"&&p==="/api/channels")return json(res,200,channels);
     if(m==="GET"&&p==="/api/profiles")return json(res,200,profiles);
-    if(m==="GET"&&p==="/api/system")return json(res,200,{cpu,ramUsed:os.totalmem()-os.freemem(),ramTotal:os.totalmem(),uptime:Math.floor(os.uptime()),activeStreams:active,maxStreams:MAX_STREAMS});
+    if(m==="GET"&&p==="/api/system")return json(res,200,{cpu,ramUsed:os.totalmem()-os.freemem(),ramTotal:os.totalmem(),uptime:Math.floor(os.uptime()),...streams.stats()});
     if(m==="POST"&&p==="/api/channels"){const b=await body(req);const c=validateChannel(b);await change(()=>channels.push(c));return json(res,201,c);}
     let match=p.match(/^\/api\/channels\/([^/]+)(\/validate)?$/);
     if(match){
       const c=channelFor(match[1]);
-      if(m==="POST"&&match[2]){const info=await probe(c);if(c.importedFrom)await change(()=>{channels=channels.map(x=>x.id===c.id&&x.source===c.source?{...x,lastValidatedAt:new Date().toISOString()}:x)});return json(res,200,info);}
+      if(m==="POST"&&match[2]){const info=await probes.get(c,requestSignal(req,res));if(c.importedFrom)await change(()=>{channels=channels.map(x=>x.id===c.id&&x.source===c.source?{...x,lastValidatedAt:new Date().toISOString()}:x)});return json(res,200,info);}
       if(m==="PUT"&&!match[2]){const b=await body(req),updated=validateChannel(b,c);await change(()=>channels=channels.map(x=>x.id===c.id?updated:x));return json(res,200,updated);}
       if(m==="DELETE"&&!match[2]){if(c.locked)throw err(400,"Không thể xóa demo.");await change(()=>channels=channels.filter(x=>x.id!==c.id));return json(res,200,{ok:true});}
       if(m==="GET"&&!match[2])return json(res,200,c);
     }
-    if(m==="POST"&&p==="/api/sessions"){const b=await body(req),c=channelFor(b.channelId),profile=profiles[b.profile];if(!profile)throw err(400,"Profile không hợp lệ.");if(active>=MAX_STREAMS)throw err(429,"Đã đạt giới hạn stream.");if(sessions.size>50)throw err(429,"Quá nhiều session.");const sourceInfo=await probe(c);const s={id:randomUUID(),channel:{...c},profile:{...profile,key:b.profile},pcm:b.audio==="s16le"&&profile.format==="mjpeg"&&sourceInfo.hasAudio,sourceInfo,status:"ready",createdAt:Date.now(),bytes:0};sessions.set(s.id,s);return json(res,201,publicSession(s));}
+    if(m==="POST"&&p==="/api/sessions"){
+      const signal=requestSignal(req,res),b=await body(req),c=channelFor(b.channelId),profile=profiles[b.profile];
+      if(!Object.hasOwn(profiles,b.profile)||!profile)throw err(400,"Profile không hợp lệ.");
+      const s=await streams.create(c,{...profile,key:b.profile},b,signal);
+      if(signal.aborted||res.destroyed){await streams.stop(s);return;}
+      return json(res,201,publicSession(s));
+    }
+    match=p.match(/^\/api\/playback\/([^/]+)$/);
+    if(m==="DELETE"&&match){await streams.stopOwner(match[1],Number(u.searchParams.get("sequence")));return json(res,200,{ok:true});}
     match=p.match(/^\/api\/sessions\/([^/]+)$/);
-    if(match){const s=sessions.get(match[1]);if(!s)throw err(404,"Session không tồn tại.");if(m==="DELETE"){stop(s);return json(res,200,{ok:true});}if(m==="GET")return json(res,200,publicSession(s));}
+    if(match){
+      const s=streams.get(match[1]);if(!s)throw err(404,"Session không tồn tại.");
+      if(m==="DELETE"){await streams.stop(s);return json(res,200,{ok:true});}
+      if(m==="GET")return json(res,200,publicSession(s));
+    }
     match=p.match(/^\/stream\/([^/]+)\/(video\.mp4|video\.mjpeg|audio\.pcm)$/);
-    if(m==="GET"&&match){const s=sessions.get(match[1]);if(!s)throw err(404,"Session không tồn tại.");return await stream(req,res,s,match[2]);}
+    if(m==="GET"&&match){
+      const s=streams.get(match[1]);if(!s)throw err(404,"Session không tồn tại.");
+      if(match[2]==="audio.pcm")return attachPCM(res,s);
+      if(match[2]!== (s.profile.format==="mp4"?"video.mp4":"video.mjpeg"))throw err(404,"Định dạng không tồn tại.");
+      return await streams.stream(req,res,s);
+    }
     throw err(404,"Không tìm thấy endpoint.");
-  }catch(e){if(res.headersSent){res.end();return;}if(!e.status)console.error(e);json(res,e.status||500,{error:e.status?e.message:"Lỗi server."});}
+  }catch(e){if(res.destroyed)return;if(res.headersSent){res.end();return;}if(!e.status)console.error("Request failed",e.name);json(res,e.status||500,{error:e.status?e.message:"Lỗi server."});}
 });
 server.listen(PORT,HOST,()=>console.log("MiniTV: http://"+HOST+":"+PORT));
-for(const sig of ["SIGINT","SIGTERM"])process.on(sig,()=>{for(const s of sessions.values())stop(s);server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),2500).unref()});
+let shuttingDown=false;
+for(const sig of ["SIGINT","SIGTERM"])process.on(sig,async()=>{
+  if(shuttingDown)return;shuttingDown=true;
+  server.close();clearInterval(cleanup);
+  await streams.shutdown();
+  server.closeAllConnections();
+  process.exitCode=0;
+});

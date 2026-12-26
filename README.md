@@ -1,4 +1,4 @@
-# MiniTV — Self-hosted streaming prototype v0.3
+# MiniTV — Self-hosted streaming prototype v0.4
 
 Prototype full-stack dành cho Ubuntu Server / ESP32. Backend thực tế dùng Node.js + FFmpeg; web là HTML/CSS/JS độc lập, không cần bundler hoặc npm dependencies. Không phụ thuộc dịch vụ cloud.
 
@@ -33,6 +33,34 @@ Trình duyệt/ESP32 truy cập qua địa chỉ LAN IP của server, ví dụ h
 docker compose up --build
 ```
 Compose bind 127.0.0.1 mặc định. Để dùng LAN, chỉnh mapping port thành `<IP-LAN-server>:3000:3000` và kiểm soát firewall. `media/` được mount read-only. Dữ liệu kênh lưu trong named volume.
+
+## Mới trong v0.4 — Streaming lifecycle
+
+- Chuyển kênh khi đang xem: chọn kênh mới nhất sẽ huỷ phiên cũ, đợi process cũ giải phóng slot và tạo phiên mới.
+- FFmpeg / FFprobe có giới hạn và hàng đợi riêng. Session kết thúc được lưu history có giới hạn, không còn chiếm quota session đang hoạt động.
+- Cache FFprobe thành công, chống probe trùng và dọn dẹp khi client ngắt kết nối.
+- Web có AbortController, kiểm soát request theo sequence, retry giới hạn và trạng thái buffering/switching/reconnecting.
+- Giữ nguyên API MJPEG, PCM tùy chọn đã có trên main và header X-PTS-Ms. Thêm profile esp32-low (320×240/12 fps).
+- Xem [audit, kết quả stress test và hướng dẫn deployment/rollback](docs/streaming-v0.4.md).
+
+### Cấu hình tùy chọn
+
+| Environment variable | Mặc định | Ý nghĩa |
+| --- | ---: | --- |
+| MAX_STREAMS | 2 | Số process FFmpeg đang chiếm slot |
+| MAX_PROBES | 2 | Số process FFprobe tối đa |
+| MAX_PENDING | 8 | Hàng đợi tối đa cho từng pool |
+| MAX_SESSIONS | 32 | Phiên chưa kết thúc, gồm ready và probing |
+| STREAM_WAIT_MS | 5000 | Thời gian chờ slot |
+| READY_TTL_MS | 60000 | Phiên ready chưa dùng sẽ hết hạn |
+| PROBE_TTL_MS | 120000 | Cache kết quả probe thành công |
+| PROBE_TIMEOUT_MS | 14000 | Timeout FFprobe |
+| STREAM_STALL_MS | 18000 | Timeout không có dữ liệu video |
+| FFMPEG_THREADS | 2 | Threads encoder FFmpeg (không phải giới hạn tổng mọi OS thread) |
+
+Giữ MAX_STREAMS=2 trên máy i3/8GB trước khi đo thực tế. HTTP 429 vẫn có thể
+xảy ra khi tải đồng thời thật sự vượt giới hạn, nhưng không còn bị tính do
+session đã dừng. Tất cả endpoints quản trị vẫn chỉ phù hợp mạng LAN tin cậy.
 
 ## Mới trong v0.3 — All-In-One-IPTV
 
